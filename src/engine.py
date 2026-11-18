@@ -1,11 +1,11 @@
 import numpy as np
+import src.config as cfg
 
 
 class LagrangePhysics:
     def __init__(self, num_particles, mu=0.01215):
         self.N = num_particles
         self.mu = mu
-        self.k_cor = 1.0
 
         self.x = np.zeros(self.N)
         self.y = np.zeros(self.N)
@@ -13,21 +13,49 @@ class LagrangePhysics:
         self.vy = np.zeros(self.N)
 
         self.cursor = 0
+        self.jacobi_ref = self.jacobi()
+
+    def set_mu(self, mu):
+        self.mu = mu
+        self.reset_jacobi()
+
+    def potential(self, x, y):
+        mu = self.mu
+        radius = cfg.CORE_RADIUS
+
+        def gravity(r2):
+            return np.where(
+                r2 < radius**2,
+                (r2 / radius**2 - 3.0) / (2.0 * radius),
+                -1.0 / np.sqrt(np.maximum(r2, radius**2))
+            )
+
+        r1_2 = (x + mu)**2 + y**2
+        r2_2 = (x - 1.0 + mu)**2 + y**2
+        return -0.5 * (x**2 + y**2) + (1.0 - mu) * gravity(r1_2) + mu * gravity(r2_2)
+
+    def jacobi(self):
+        return -2.0 * self.potential(self.x, self.y) - self.vx**2 - self.vy**2
+
+    def reset_jacobi(self):
+        self.jacobi_ref[:] = self.jacobi()
+
+    def jacobi_error(self):
+        return np.abs(self.jacobi() - self.jacobi_ref)
 
     def accel(self, x, y, vx, vy):
         mu = self.mu
         dx1 = x + mu
         dx2 = x - 1.0 + mu
 
-        # небольшое сглаживание, чтобы частицы не улетали в бесконечность у центров масс
-        r1_3 = np.maximum(dx1**2 + y**2, 1e-3) ** 1.5
-        r2_3 = np.maximum(dx2**2 + y**2, 1e-3) ** 1.5
+        r1_3 = np.maximum(dx1**2 + y**2, cfg.CORE_RADIUS**2) ** 1.5
+        r2_3 = np.maximum(dx2**2 + y**2, cfg.CORE_RADIUS**2) ** 1.5
 
-        ax = 2.0 * self.k_cor * vy + x - (1.0 - mu) * dx1 / r1_3 - mu * dx2 / r2_3
-        ay = -2.0 * self.k_cor * vx + y - (1.0 - mu) * y / r1_3 - mu * y / r2_3
+        ax = 2.0 * vy + x - (1.0 - mu) * dx1 / r1_3 - mu * dx2 / r2_3
+        ay = -2.0 * vx + y - (1.0 - mu) * y / r1_3 - mu * y / r2_3
         return ax, ay
 
-    def step(self, dt=0.008):
+    def step(self, dt=cfg.DT):
         x, y, vx, vy = self.x, self.y, self.vx, self.vy
 
         ax1, ay1 = self.accel(x, y, vx, vy)
@@ -52,11 +80,8 @@ class LagrangePhysics:
     def get_lagrange_points(self):
         mu = self.mu
 
-        # dU/dx = 0 на оси y = 0
         def f(x):
-            d1 = x + mu
-            d2 = x - 1.0 + mu
-            return x - (1.0 - mu) * np.sign(d1) / (d1**2) - mu * np.sign(d2) / (d2**2)
+            return self.accel(x, 0.0, 0.0, 0.0)[0]
 
         def solve_bisect(a, b):
             for _ in range(35):
@@ -93,6 +118,7 @@ class LagrangePhysics:
 
         self.vx.fill(0.0)
         self.vy.fill(0.0)
+        self.reset_jacobi()
 
     def spawn_l1_stream(self):
         x_l1, _ = self.get_lagrange_points()["L1"]
@@ -100,6 +126,7 @@ class LagrangePhysics:
         self.y = np.random.normal(0.0, 0.08, self.N)
         self.vx = np.random.normal(0.0, 0.05, self.N)
         self.vy = np.random.normal(0.0, 0.05, self.N)
+        self.reset_jacobi()
 
     def spawn_horseshoe(self):
         phi = np.random.uniform(0.15, 2 * np.pi - 0.15, self.N)
@@ -109,6 +136,7 @@ class LagrangePhysics:
         self.y = r * np.sin(phi)
         self.vx.fill(0.0)
         self.vy.fill(0.0)
+        self.reset_jacobi()
 
     def spawn_at(self, cx, cy, count=500, spread=0.035):
         idx = np.arange(self.cursor, self.cursor + count) % self.N
@@ -116,4 +144,5 @@ class LagrangePhysics:
         self.y[idx] = np.random.normal(cy, spread, count)
         self.vx[idx] = 0.0
         self.vy[idx] = 0.0
+        self.jacobi_ref[idx] = self.jacobi()[idx]
         self.cursor = (self.cursor + count) % self.N

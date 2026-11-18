@@ -1,12 +1,13 @@
 N_PARTICLES = 10000
-DT = 0.008
-SUBSTEPS = 2
+DT = 0.004
+SUBSTEPS = 4
+TIME_SCALE = 1.0 / 1.5
 FPS = 60
+CORE_RADIUS = 0.001**0.5
 
 PARTICLE_SIZE = 5.5
 PARTICLE_ALPHA = 120
 
-# критическое отношение масс Рауса: (1 - sqrt(69)/9) / 2
 MU_ROUTH = 0.0385209
 
 PRESETS = {

@@ -1,12 +1,13 @@
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QPainter, QColor, QFont
+from PyQt6.QtGui import QPainter, QColor, QFont, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
-    QPushButton, QSlider, QLabel, QGroupBox, QComboBox, QCheckBox
+    QPushButton, QSlider, QLabel, QGroupBox, QComboBox
 )
 import src.config as cfg
+from src.items import ParticleItem, ContourLayer
 
 pg.setConfigOptions(antialias=True)
 
@@ -21,6 +22,7 @@ class SimulationWindow(QMainWindow):
     def __init__(self, engine):
         super().__init__()
         self.engine = engine
+        self.restore_maximized = False
         self.setWindowTitle("Точки Лагранжа (ограниченная задача трех тел)")
         self.resize(1250, 820)
 
@@ -28,7 +30,6 @@ class SimulationWindow(QMainWindow):
         self.setCentralWidget(central)
         layout = QHBoxLayout(central)
 
-        # график
         self.view = pg.GraphicsLayoutWidget()
         self.view.setBackground('#07090e')
         layout.addWidget(self.view, stretch=1)
@@ -40,10 +41,11 @@ class SimulationWindow(QMainWindow):
         self.plot.hideAxis('left')
         self.plot.hideAxis('bottom')
 
-        # сетка для линий уровня потенциала
         self.grid_n = 220
         self.extent = 1.65
         scale = (2.0 * self.extent) / (self.grid_n - 1)
+        lin = np.linspace(-self.extent, self.extent, self.grid_n)
+        self.grid = np.meshgrid(lin, lin, indexing='ij')
 
         self.contours = []
         pen_iso = pg.mkPen(color=(70, 170, 230, 45), width=1.0)
@@ -52,10 +54,8 @@ class SimulationWindow(QMainWindow):
             c.setPos(-self.extent, -self.extent)
             c.setScale(scale)
             c.setZValue(-10)
-            self.plot.addItem(c)
             self.contours.append(c)
 
-        # сепаратрисы через L1, L2, L3
         self.separatrices = []
         pen_sep = pg.mkPen(color=(130, 210, 255, 110), width=1.4, style=Qt.PenStyle.DashLine)
         for _ in range(3):
@@ -63,14 +63,14 @@ class SimulationWindow(QMainWindow):
             c.setPos(-self.extent, -self.extent)
             c.setScale(scale)
             c.setZValue(-9)
-            self.plot.addItem(c)
             self.separatrices.append(c)
 
-        # частицы
-        self.scatter = AdditiveScatter(size=cfg.PARTICLE_SIZE, pen=None)
-        self.plot.addItem(self.scatter)
+        self.background = ContourLayer(self.contours + self.separatrices, self.extent, scale)
+        self.plot.addItem(self.background)
 
-        # массивные тела (pxMode=False чтобы масштабировались при зуме)
+        self.scatter = ParticleItem(size=cfg.PARTICLE_SIZE)
+        self.plot.addItem(self.scatter, ignoreBounds=True)
+
         self.bodies_glow = AdditiveScatter(pxMode=False, pen=None)
         self.bodies_core = pg.ScatterPlotItem(pxMode=False, pen=None)
         self.bodies_glow.setZValue(5)
@@ -78,7 +78,6 @@ class SimulationWindow(QMainWindow):
         self.plot.addItem(self.bodies_glow)
         self.plot.addItem(self.bodies_core)
 
-        # точки L1-L5
         self.l_dots = self.plot.plot(
             [], [], pen=None, symbol='+', symbolSize=10,
             symbolPen=pg.mkPen('#ff5e7e', width=1.5)
@@ -95,21 +94,34 @@ class SimulationWindow(QMainWindow):
 
         self.plot.scene().sigMouseClicked.connect(self.on_click)
 
-        # боковая панель
         layout.addWidget(self.init_ui())
+
+        self.fullscreen_shortcut = QShortcut(QKeySequence('F11'), self)
+        self.fullscreen_shortcut.setAutoRepeat(False)
+        self.fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
+        self.escape_shortcut = QShortcut(QKeySequence('Esc'), self)
+        self.escape_shortcut.activated.connect(self.leave_fullscreen)
+
+        self.contour_timer = QTimer(self)
+        self.contour_timer.setSingleShot(True)
+        self.contour_timer.setInterval(120)
+        self.contour_timer.timeout.connect(self.update_contours)
 
         self.apply_preset("Земля - Луна")
 
-        self.timer = QTimer()
+        self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(1000 // cfg.FPS)
+
+        self.diagnostic_timer = QTimer(self)
+        self.diagnostic_timer.timeout.connect(self.update_diagnostics)
+        self.diagnostic_timer.start(250)
 
     def init_ui(self):
         panel = QWidget()
         panel.setFixedWidth(290)
         vbox = QVBoxLayout(panel)
 
-        # выбор системы
         grp_sys = QGroupBox("Система")
         l_sys = QVBoxLayout(grp_sys)
         self.combo_preset = QComboBox()
@@ -118,7 +130,6 @@ class SimulationWindow(QMainWindow):
         l_sys.addWidget(self.combo_preset)
         vbox.addWidget(grp_sys)
 
-        # параметр масс
         grp_mu = QGroupBox("Приведенная масса μ")
         l_mu = QVBoxLayout(grp_mu)
 
@@ -128,25 +139,20 @@ class SimulationWindow(QMainWindow):
         self.slider_mu = QSlider(Qt.Orientation.Horizontal)
         self.slider_mu.setRange(5, 3000)
         self.slider_mu.valueChanged.connect(self.on_slider_mu)
+        self.slider_mu.sliderReleased.connect(self.update_contours)
         l_mu.addWidget(self.slider_mu)
 
         self.lbl_status = QLabel()
         self.lbl_status.setWordWrap(True)
         l_mu.addWidget(self.lbl_status)
 
-        self.chk_coriolis = QCheckBox("Учитывать силу Кориолиса")
-        self.chk_coriolis.setChecked(True)
-        self.chk_coriolis.toggled.connect(self.on_coriolis_toggle)
-        l_mu.addWidget(self.chk_coriolis)
-
         vbox.addWidget(grp_mu)
 
-        # начальные условия
         grp_init = QGroupBox("Начальное распределение")
         l_init = QVBoxLayout(grp_init)
 
         b_troj = QPushButton("Облака в L4 и L5")
-        b_troj.clicked.connect(self.engine.spawn_trojans)
+        b_troj.clicked.connect(lambda: self.engine.spawn_trojans())
         l_init.addWidget(b_troj)
 
         b_l1 = QPushButton("Поток через L1")
@@ -159,16 +165,43 @@ class SimulationWindow(QMainWindow):
 
         vbox.addWidget(grp_init)
 
-        # info = QLabel("ЛКМ по графику — добавить частицы\nКолесико — масштаб")
-        # info.setStyleSheet("color: #888; font-size: 11px;")
-        # vbox.addWidget(info)
+        grp_error = QGroupBox("Ошибка интеграла Якоби")
+        l_error = QVBoxLayout(grp_error)
+        self.lbl_error = QLabel()
+        self.lbl_error.setToolTip(
+            "Изменение интеграла Якоби относительно начального значения.\n"
+            "При изменении массы или распределения отсчёт начинается заново."
+        )
+        l_error.addWidget(self.lbl_error)
+        vbox.addWidget(grp_error)
 
         vbox.addStretch()
+        self.fullscreen_button = QPushButton("На весь экран · F11")
+        self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
+        self.fullscreen_button.setToolTip("F11 — переключить режим, Esc — выйти из полноэкранного режима")
+        vbox.addWidget(self.fullscreen_button)
         return panel
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.leave_fullscreen()
+        else:
+            self.restore_maximized = self.isMaximized()
+            self.showFullScreen()
+            self.fullscreen_button.setText("Выйти из полного экрана · F11")
+
+    def leave_fullscreen(self):
+        if not self.isFullScreen():
+            return
+        if self.restore_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.fullscreen_button.setText("На весь экран · F11")
 
     def apply_preset(self, name):
         p = cfg.PRESETS[name]
-        self.engine.mu = p["mu"]
+        self.engine.set_mu(p["mu"])
 
         self.slider_mu.blockSignals(True)
         self.slider_mu.setValue(int(p["mu"] * 10000))
@@ -181,17 +214,24 @@ class SimulationWindow(QMainWindow):
         self.m2_style = (p["m2_color"], p["m2_size"])
 
         self.update_scene()
+        self.update_contours()
         if "двойная" in name.lower():
             self.engine.spawn_l1_stream()
         else:
             self.engine.spawn_trojans()
+        self.scatter.setData(self.engine.x, self.engine.y)
+        self.update_diagnostics()
 
     def on_slider_mu(self, val):
-        self.engine.mu = val / 10000.0
+        self.engine.set_mu(val / 10000.0)
         self.update_scene()
-
-    def on_coriolis_toggle(self, checked):
-        self.engine.k_cor = 1.0 if checked else 0.0
+        self.update_diagnostics()
+        self.contour_timer.stop()
+        self.background.hide()
+        for iso in self.contours + self.separatrices:
+            iso.hide()
+        if not self.slider_mu.isSliderDown():
+            self.contour_timer.start()
 
     def update_scene(self):
         mu = self.engine.mu
@@ -215,7 +255,6 @@ class SimulationWindow(QMainWindow):
             brush=[pg.mkBrush(QColor(c1)), pg.mkBrush(QColor(c2))]
         )
 
-        # ореол вокруг планет
         gx, gy, gs, gb = [], [], [], []
         for px, col, w in [(x1, c1, w1), (x2, c2, w2)]:
             for mult, alpha in [(1.45, 90), (2.1, 45), (3.1, 20)]:
@@ -228,35 +267,39 @@ class SimulationWindow(QMainWindow):
 
         self.bodies_glow.setData(x=gx, y=gy, size=gs, brush=gb)
 
-        pts = self.engine.get_lagrange_points()
-        self.l_dots.setData([p[0] for p in pts.values()], [p[1] for p in pts.values()])
-        for name, (px, py) in pts.items():
+        self.points = self.engine.get_lagrange_points()
+        self.l_dots.setData([p[0] for p in self.points.values()], [p[1] for p in self.points.values()])
+        for name, (px, py) in self.points.items():
             self.l_text[name].setPos(px, py)
 
-        self.update_contours(pts)
-
-    def update_contours(self, pts):
-        mu = self.engine.mu
-        lin = np.linspace(-self.extent, self.extent, self.grid_n)
-        X, Y = np.meshgrid(lin, lin, indexing='ij')
-
-        r1 = np.sqrt((X + mu)**2 + Y**2 + 1e-4)
-        r2 = np.sqrt((X - 1.0 + mu)**2 + Y**2 + 1e-4)
-        U = -0.5 * (X**2 + Y**2) - (1.0 - mu) / r1 - mu / r2
-
-        u_max = -1.5 + 0.5 * mu * (1.0 - mu)
+    def update_contours(self):
+        self.contour_timer.stop()
+        U = self.engine.potential(*self.grid)
+        u_max = self.engine.potential(*self.points["L4"])
         t = np.linspace(0.045, 0.95, len(self.contours))
         levels = u_max - t**2
 
         for iso, lvl in zip(self.contours, levels):
             iso.setData(U, level=float(lvl))
+            iso.generatePath()
+            iso.show()
 
         for iso, key in zip(self.separatrices, ["L1", "L2", "L3"]):
-            px, py = pts[key]
-            r1_p = np.hypot(px + mu, py)
-            r2_p = np.hypot(px - 1.0 + mu, py)
-            u_sep = -0.5 * (px**2 + py**2) - (1.0 - mu) / r1_p - mu / r2_p
+            u_sep = self.engine.potential(*self.points[key])
             iso.setData(U, level=float(u_sep))
+            iso.generatePath()
+            iso.show()
+        self.background.update()
+        self.background.show()
+
+    def update_diagnostics(self):
+        error = self.engine.jacobi_error()
+        median, p95, maximum = np.percentile(error, [50, 95, 100])
+        self.lbl_error.setText(
+            f"Медиана |ΔC|: {median:.2e}\n"
+            f"95-й процентиль: {p95:.2e}\n"
+            f"Максимум: {maximum:.2e}"
+        )
 
     def on_click(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton:
@@ -267,5 +310,5 @@ class SimulationWindow(QMainWindow):
 
     def tick(self):
         for _ in range(cfg.SUBSTEPS):
-            self.engine.step(dt=cfg.DT)
+            self.engine.step(dt=cfg.DT * cfg.TIME_SCALE)
         self.scatter.setData(self.engine.x, self.engine.y)
